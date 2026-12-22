@@ -5,23 +5,41 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/queue.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PORT "9000"
 #define DATA_FILE "/var/tmp/aesdsocketdata"
 #define BACKLOG 10
 #define CHUNK_SIZE 4096
+#define TIMESTAMP_INTERVAL_SEC 10
 
 static volatile sig_atomic_t exit_requested = 0;
+
+static pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t timer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t timer_cond = PTHREAD_COND_INITIALIZER;
+
+struct client_thread_node {
+    pthread_t thread_id;
+    int client_fd;
+    char client_ip[INET_ADDRSTRLEN];
+    volatile bool complete;
+    SLIST_ENTRY(client_thread_node) entries;
+};
+
+SLIST_HEAD(thread_list_head, client_thread_node);
 
 static void signal_handler(int signo)
 {
@@ -127,14 +145,21 @@ static int send_all(int fd, const char *buf, size_t len)
 
 static int append_packet_and_send_file(int client_fd, const char *packet, size_t packet_len)
 {
+    if (pthread_mutex_lock(&file_mutex) != 0) {
+        syslog(LOG_ERR, "pthread_mutex_lock(file_mutex) failed");
+        return -1;
+    }
+
     int data_fd = open(DATA_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644);
     if (data_fd < 0) {
         syslog(LOG_ERR, "open(%s) for append failed: %s", DATA_FILE, strerror(errno));
+        pthread_mutex_unlock(&file_mutex);
         return -1;
     }
 
     if (write_all(data_fd, packet, packet_len) < 0) {
         close(data_fd);
+        pthread_mutex_unlock(&file_mutex);
         return -1;
     }
     close(data_fd);
@@ -142,10 +167,12 @@ static int append_packet_and_send_file(int client_fd, const char *packet, size_t
     data_fd = open(DATA_FILE, O_RDONLY);
     if (data_fd < 0) {
         syslog(LOG_ERR, "open(%s) for read failed: %s", DATA_FILE, strerror(errno));
+        pthread_mutex_unlock(&file_mutex);
         return -1;
     }
 
     char read_buf[CHUNK_SIZE];
+    int status = 0;
     for (;;) {
         ssize_t n = read(data_fd, read_buf, sizeof(read_buf));
         if (n < 0) {
@@ -153,20 +180,21 @@ static int append_packet_and_send_file(int client_fd, const char *packet, size_t
                 continue;
             }
             syslog(LOG_ERR, "read(%s) failed: %s", DATA_FILE, strerror(errno));
-            close(data_fd);
-            return -1;
+            status = -1;
+            break;
         }
         if (n == 0) {
             break;
         }
         if (send_all(client_fd, read_buf, (size_t)n) < 0) {
-            close(data_fd);
-            return -1;
+            status = -1;
+            break;
         }
     }
 
     close(data_fd);
-    return 0;
+    pthread_mutex_unlock(&file_mutex);
+    return status;
 }
 
 static void handle_client(int client_fd)
@@ -249,6 +277,100 @@ static void handle_client(int client_fd)
     free(packet_buf);
 }
 
+static void *client_thread_func(void *arg)
+{
+    struct client_thread_node *node = (struct client_thread_node *)arg;
+
+    syslog(LOG_INFO, "Accepted connection from %s", node->client_ip);
+
+    handle_client(node->client_fd);
+
+    close(node->client_fd);
+    syslog(LOG_INFO, "Closed connection from %s", node->client_ip);
+
+    node->complete = true;
+    return NULL;
+}
+
+static void *timestamp_thread_func(void *arg)
+{
+    (void)arg;
+    struct timespec next_tick;
+    clock_gettime(CLOCK_REALTIME, &next_tick);
+
+    while (!exit_requested) {
+        next_tick.tv_sec += TIMESTAMP_INTERVAL_SEC;
+
+        pthread_mutex_lock(&timer_mutex);
+        while (!exit_requested) {
+            int rc = pthread_cond_timedwait(&timer_cond, &timer_mutex, &next_tick);
+            if (rc == ETIMEDOUT) {
+                break;
+            }
+        }
+        pthread_mutex_unlock(&timer_mutex);
+
+        if (exit_requested) {
+            break;
+        }
+
+        time_t now = time(NULL);
+        struct tm tm_now;
+        if (localtime_r(&now, &tm_now) == NULL) {
+            syslog(LOG_ERR, "localtime_r() failed");
+            continue;
+        }
+
+        char time_str[64];
+        size_t len = strftime(time_str, sizeof(time_str), "%a, %d %b %Y %T %z", &tm_now);
+        if (len == 0) {
+            syslog(LOG_ERR, "strftime() failed");
+            continue;
+        }
+
+        char ts_line[128];
+        int line_len = snprintf(ts_line, sizeof(ts_line), "timestamp:%s\n", time_str);
+        if (line_len <= 0 || (size_t)line_len >= sizeof(ts_line)) {
+            syslog(LOG_ERR, "snprintf() for timestamp failed");
+            continue;
+        }
+
+        pthread_mutex_lock(&file_mutex);
+        int data_fd = open(DATA_FILE, O_CREAT | O_WRONLY | O_APPEND, 0644);
+        if (data_fd >= 0) {
+            write_all(data_fd, ts_line, (size_t)line_len);
+            close(data_fd);
+        } else {
+            syslog(LOG_ERR, "open(%s) for timestamp failed: %s", DATA_FILE, strerror(errno));
+        }
+        pthread_mutex_unlock(&file_mutex);
+    }
+
+    return NULL;
+}
+
+static void join_completed_threads(struct thread_list_head *head, bool wait_all)
+{
+    struct client_thread_node *node = SLIST_FIRST(head);
+    struct client_thread_node *prev = NULL;
+
+    while (node != NULL) {
+        struct client_thread_node *next = SLIST_NEXT(node, entries);
+        if (wait_all || node->complete) {
+            pthread_join(node->thread_id, NULL);
+            if (prev == NULL) {
+                SLIST_REMOVE_HEAD(head, entries);
+            } else {
+                SLIST_NEXT(prev, entries) = next;
+            }
+            free(node);
+        } else {
+            prev = node;
+        }
+        node = next;
+    }
+}
+
 int main(int argc, char *argv[])
 {
     bool daemon_mode = false;
@@ -328,6 +450,19 @@ int main(int argc, char *argv[])
         }
     }
 
+    pthread_t timer_thread;
+    bool timer_started = false;
+    if (pthread_create(&timer_thread, NULL, timestamp_thread_func, NULL) != 0) {
+        syslog(LOG_ERR, "pthread_create(timestamp_thread) failed");
+        close(server_fd);
+        closelog();
+        return -1;
+    }
+    timer_started = true;
+
+    struct thread_list_head thread_head;
+    SLIST_INIT(&thread_head);
+
     while (!exit_requested) {
         struct sockaddr_in client_addr;
         socklen_t client_addr_len = sizeof(client_addr);
@@ -341,18 +476,29 @@ int main(int argc, char *argv[])
             continue;
         }
 
-        char client_ip[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip)) == NULL) {
-            strncpy(client_ip, "unknown", sizeof(client_ip));
-            client_ip[sizeof(client_ip) - 1] = '\0';
+        struct client_thread_node *node = calloc(1, sizeof(*node));
+        if (node == NULL) {
+            syslog(LOG_ERR, "calloc() failed for client_thread_node");
+            close(client_fd);
+            continue;
         }
 
-        syslog(LOG_INFO, "Accepted connection from %s", client_ip);
+        node->client_fd = client_fd;
+        node->complete = false;
+        if (inet_ntop(AF_INET, &client_addr.sin_addr, node->client_ip, sizeof(node->client_ip)) == NULL) {
+            strncpy(node->client_ip, "unknown", sizeof(node->client_ip));
+            node->client_ip[sizeof(node->client_ip) - 1] = '\0';
+        }
 
-        handle_client(client_fd);
+        if (pthread_create(&node->thread_id, NULL, client_thread_func, node) != 0) {
+            syslog(LOG_ERR, "pthread_create(client_thread) failed");
+            close(client_fd);
+            free(node);
+            continue;
+        }
 
-        close(client_fd);
-        syslog(LOG_INFO, "Closed connection from %s", client_ip);
+        SLIST_INSERT_HEAD(&thread_head, node, entries);
+        join_completed_threads(&thread_head, false);
     }
 
     if (exit_requested) {
@@ -361,9 +507,22 @@ int main(int argc, char *argv[])
 
     close(server_fd);
 
+    if (timer_started) {
+        pthread_mutex_lock(&timer_mutex);
+        pthread_cond_signal(&timer_cond);
+        pthread_mutex_unlock(&timer_mutex);
+        pthread_join(timer_thread, NULL);
+    }
+
+    join_completed_threads(&thread_head, true);
+
     if (unlink(DATA_FILE) < 0 && errno != ENOENT) {
         syslog(LOG_ERR, "unlink(%s) failed: %s", DATA_FILE, strerror(errno));
     }
+
+    pthread_mutex_destroy(&file_mutex);
+    pthread_mutex_destroy(&timer_mutex);
+    pthread_cond_destroy(&timer_cond);
 
     closelog();
     return 0;

@@ -3,6 +3,7 @@ ifeq ($(origin CC), default)
 endif
 
 CFLAGS ?= -Wall -Wextra -Werror -g
+LDFLAGS ?= -pthread
 
 TARGET := aesdsocket
 SRCS := aesdsocket.c
@@ -15,10 +16,10 @@ default: all
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 %.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) -pthread -c -o $@ $<
 
 clean:
 	rm -f $(TARGET) *.o
