@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +22,7 @@
 
 #define PORT "9000"
 #define DATA_FILE "/var/tmp/aesdsocketdata"
-#define BACKLOG 10
+#define BACKLOG 128
 #define CHUNK_SIZE 4096
 #define TIMESTAMP_INTERVAL_SEC 10
 
@@ -35,7 +36,7 @@ struct client_thread_node {
     pthread_t thread_id;
     int client_fd;
     char client_ip[INET_ADDRSTRLEN];
-    volatile bool complete;
+    atomic_bool complete;
     SLIST_ENTRY(client_thread_node) entries;
 };
 
@@ -61,6 +62,10 @@ static int setup_signals(void)
     }
     if (sigaction(SIGTERM, &sa, NULL) == -1) {
         syslog(LOG_ERR, "sigaction(SIGTERM) failed: %s", strerror(errno));
+        return -1;
+    }
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        syslog(LOG_ERR, "signal(SIGPIPE, SIG_IGN) failed: %s", strerror(errno));
         return -1;
     }
     return 0;
@@ -130,7 +135,7 @@ static int send_all(int fd, const char *buf, size_t len)
 {
     size_t total_sent = 0;
     while (total_sent < len) {
-        ssize_t n = send(fd, buf + total_sent, len - total_sent, 0);
+        ssize_t n = send(fd, buf + total_sent, len - total_sent, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -165,16 +170,18 @@ static int append_packet_and_send_file(int client_fd, const char *packet, size_t
     close(data_fd);
 
     data_fd = open(DATA_FILE, O_RDONLY);
+    pthread_mutex_unlock(&file_mutex);
     if (data_fd < 0) {
         syslog(LOG_ERR, "open(%s) for read failed: %s", DATA_FILE, strerror(errno));
-        pthread_mutex_unlock(&file_mutex);
         return -1;
     }
 
     char read_buf[CHUNK_SIZE];
     int status = 0;
     for (;;) {
+        pthread_mutex_lock(&file_mutex);
         ssize_t n = read(data_fd, read_buf, sizeof(read_buf));
+        pthread_mutex_unlock(&file_mutex);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -193,7 +200,6 @@ static int append_packet_and_send_file(int client_fd, const char *packet, size_t
     }
 
     close(data_fd);
-    pthread_mutex_unlock(&file_mutex);
     return status;
 }
 
@@ -288,7 +294,7 @@ static void *client_thread_func(void *arg)
     close(node->client_fd);
     syslog(LOG_INFO, "Closed connection from %s", node->client_ip);
 
-    node->complete = true;
+    atomic_store(&node->complete, true);
     return NULL;
 }
 
@@ -356,7 +362,7 @@ static void join_completed_threads(struct thread_list_head *head, bool wait_all)
 
     while (node != NULL) {
         struct client_thread_node *next = SLIST_NEXT(node, entries);
-        if (wait_all || node->complete) {
+        if (wait_all || atomic_load(&node->complete)) {
             pthread_join(node->thread_id, NULL);
             if (prev == NULL) {
                 SLIST_REMOVE_HEAD(head, entries);
@@ -484,7 +490,7 @@ int main(int argc, char *argv[])
         }
 
         node->client_fd = client_fd;
-        node->complete = false;
+        atomic_init(&node->complete, false);
         if (inet_ntop(AF_INET, &client_addr.sin_addr, node->client_ip, sizeof(node->client_ip)) == NULL) {
             strncpy(node->client_ip, "unknown", sizeof(node->client_ip));
             node->client_ip[sizeof(node->client_ip) - 1] = '\0';
